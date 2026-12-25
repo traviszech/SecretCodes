@@ -18,12 +18,13 @@ Whether you’re a security researcher, forensic analyst, or Android enthusiast,
 
 Before you begin, ensure you have:
 
-* **ADB installed** on your system:
+* **ADB installed** on your system (Linux example):
 
 ```bash
 sudo apt install adb -y
 ````
 
+* On Windows, install [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools), then add its directory to `PATH` or place `secretCodes.bat` in that directory alongside `adb.exe`. The batch file uses built-in Windows PowerShell 5.1.
 * **USB debugging** or **Wireless debugging** enabled on the target Android device.
 * Exactly **one authorized device connected** for default mode, or one selected wireless device with `-wireless`. For wireless debugging on Android 11+, use a current Android SDK Platform-Tools version.
 * Proper **authorization** to access the device.
@@ -67,6 +68,25 @@ chmod +x secretCodes.sh
 ```bash
 ./secretCodes.sh
 ```
+
+---
+
+### 🪟 Run SecretCodes on Windows
+
+Open Command Prompt in the repository directory. No Bash, WSL, Python, or separate PowerShell script is required.
+
+```bat
+secretCodes.bat --help
+secretCodes.bat
+secretCodes.bat --csv
+secretCodes.bat --json --quiet
+secretCodes.bat -wireless
+secretCodes.bat -wireless 192.168.1.50:37123 --json
+```
+
+From PowerShell, prefix the batch filename with `.\`. For example: `.\secretCodes.bat -wireless --csv`.
+
+Wireless ADB pairing follows the instructions below; use the same `adb pair` command and replace `./secretCodes.sh` with `secretCodes.bat` in the examples. The batch file writes the same timestamped UTF-8 text, CSV or JSON exports to the current working directory and returns a nonzero exit code for connection failures or fatal extraction errors.
 
 ---
 
@@ -142,7 +162,7 @@ Secret_Codes_2025-12-31_12-00-00.txt
 
 ---
 
-### 🧩 Included Script
+### 🧩 Included Scripts
 
 #### **`secretCodes.sh`**
 
@@ -150,6 +170,11 @@ Secret_Codes_2025-12-31_12-00-00.txt
 * Works on **non-rooted devices**.
 * Output formats: **text**, **CSV**, **JSON**.
 * Supports **QUIET mode** for silent operation.
+
+#### **`secretCodes.bat`**
+
+* Standalone Windows batch launcher with embedded PowerShell 5.1.
+* Supports the same USB and wireless ADB selection, export flags, and quiet mode as the Bash script.
 
 > ⚠️ Some secret codes may not be accessible on modern devices due to OEM restrictions or Android version limitations.
 
