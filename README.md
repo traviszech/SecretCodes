@@ -86,7 +86,7 @@ secretCodes.bat -wireless 192.168.1.50:37123 --json
 
 From PowerShell, prefix the batch filename with `.\`. For example: `.\secretCodes.bat -wireless --csv`.
 
-Wireless ADB pairing follows the instructions below; use the same `adb pair` command and replace `./secretCodes.sh` with `secretCodes.bat` in the examples. The batch file writes the same timestamped UTF-8 text, CSV or JSON exports to the current working directory and returns a nonzero exit code for connection failures or fatal extraction errors.
+Wireless ADB pairing follows the instructions below; use the same `adb pair` command and replace `./secretCodes.sh` with `secretCodes.bat` in the examples. The batch file writes timestamped UTF-8 text, CSV or JSON exports (legacy filtering, without the Bash scheme evidence field) to the current working directory and returns a nonzero exit code for connection failures or fatal extraction errors.
 
 ---
 
@@ -133,6 +133,7 @@ The script supports multiple output modes:
 | `--json`     | Export results to JSON for programmatic use            |
 | `--quiet`    | Suppress console output, write directly to output file |
 | `-wireless [HOST:PORT]` | Use wireless ADB; optionally connect to a specific endpoint |
+| `--output-dir DIR` | Bash only: write to an explicit directory instead of the current directory |
 | `--help`     | Display help menu                                      |
 
 **Examples:**
@@ -142,7 +143,15 @@ The script supports multiple output modes:
 ./secretCodes.sh --json --quiet
 ```
 
-Output files are automatically timestamped and include device metadata:
+Bash exports are automatically timestamped, include metadata in CSV/JSON, and report the absolute path after a completed write (unless `--quiet` is set). The Bash script returns nonzero on failed writes or lost connections, and exit code 2 if a completed export is partial because package dumps failed. The Windows edition retains its existing output behavior.
+
+Termux example (run `termux-setup-storage` and grant permission first):
+
+```bash
+bash secretCodes.sh -wireless --csv --output-dir ~/storage/downloads
+```
+
+Example filenames:
 
 ```
 Secret_Codes_2025-12-31_12-00-00.csv
@@ -155,7 +164,7 @@ Secret_Codes_2025-12-31_12-00-00.txt
 ### 🧠 How It Works
 
 * Enumerates **system packages** (`pm list packages -s`) via ADB.
-* Extracts **android_secret_code** authorities from package manifests (`pm dump`).
+* The updated Bash script parses package-manager intent-filter dumps (`pm dump`) and emits literal authorities only when the same filter includes the `android_secret_code` scheme. CSV/JSON results include a `scheme` field. The existing Windows batch edition still uses the legacy authority filter; it may include unrelated authorities. Neither implementation verifies that a code works or is safe to dial.
 * Filters and deduplicates codes for clean output.
 * Supports **structured CSV and JSON** export alongside text for human readability.
 * Adds a **colorized console output** for easy readability (unless `--quiet` is used).
@@ -168,7 +177,7 @@ Secret_Codes_2025-12-31_12-00-00.txt
 
 * Bash utility for automated enumeration of hidden Android secret codes.
 * Works on **non-rooted devices**.
-* Output formats: **text**, **CSV**, **JSON**.
+* Output formats: **text**, **CSV**, **JSON**; Bash CSV/JSON includes the scheme evidence field.
 * Supports **QUIET mode** for silent operation.
 
 #### **`secretCodes.bat`**

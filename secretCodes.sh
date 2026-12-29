@@ -2,7 +2,7 @@
 
 # -----------------------------------------------------------
 # Android Secret Dialer Code Extraction Tool
-# Supports: --csv | --json | --quiet | -wireless [HOST:PORT]
+# Supports: --csv | --json | --quiet | --output-dir DIR | -wireless [HOST:PORT]
 # -----------------------------------------------------------
 
 # ---------------- Defaults ----------------
@@ -10,6 +10,7 @@ EXPORT_MODE="text"   # text | csv | json
 QUIET=0
 WIRELESS=0
 WIRELESS_ENDPOINT=""
+OUTPUT_DIR="."
 
 # ---------------- Colors ----------------
 RED='\033[1;31m'
@@ -54,7 +55,8 @@ Usage:
 Options:
   --csv        Export results to CSV format
   --json       Export results to JSON format
-  --quiet      Suppress console output (log file only)
+  --quiet      Suppress normal console output
+  --output-dir DIR  Save the export in DIR (default: current directory)
   -wireless, --wireless [HOST:PORT]
                Use an authorized wireless ADB device.
                Optionally connect to a specific host and debugging port.
@@ -63,6 +65,7 @@ Options:
 Examples:
   $(basename "$0") --csv
   $(basename "$0") --json --quiet
+  $(basename "$0") --csv --output-dir ~/storage/downloads
   $(basename "$0") -wireless
   $(basename "$0") -wireless 192.168.1.50:37123 --csv${RESET}"
 }
@@ -73,6 +76,14 @@ while [ "$#" -gt 0 ]; do
         --csv)      EXPORT_MODE="csv" ;;
         --json)     EXPORT_MODE="json" ;;
         --quiet)    QUIET=1 ;;
+        --output-dir)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+                echo "--output-dir requires a directory path." >&2
+                exit 1
+            fi
+            OUTPUT_DIR="$2"
+            shift
+            ;;
         -wireless|--wireless)
             WIRELESS=1
             if [ "$#" -gt 1 ] && [[ "$2" != -* ]]; then
@@ -93,8 +104,18 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-# ---------------- Trap Ctrl-C ----------------
-trap 'echo -e "\n${WHITE}Interrupted by user${RESET}"; exit 1' INT
+# ---------------- Error handling ----------------
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+set -o pipefail
+temp_file=""
+cleanup() {
+    [ -z "$temp_file" ] || rm -f -- "$temp_file"
+}
+trap cleanup EXIT
+trap 'fail "Interrupted by user."' INT TERM
 
 # ---------------- Pre-flight Checks ----------------
 command -v adb >/dev/null 2>&1 || {
@@ -107,6 +128,10 @@ if [ -n "$WIRELESS_ENDPOINT" ]; then
     if ! [[ "$WIRELESS_ENDPOINT" =~ ^([[:alnum:]][[:alnum:]_.-]*|\[[[:alnum:]:.%_-]+\]):[0-9]{1,5}$ ]]; then
         echo -e "${RED}Invalid wireless endpoint. Use HOST:PORT (or [IPv6]:PORT).${RESET}" >&2
         exit 1
+    fi
+    port=${WIRELESS_ENDPOINT##*:}
+    if (( 10#$port < 1 || 10#$port > 65535 )); then
+        fail "Invalid wireless port; use 1–65535."
     fi
     if ! connect_result=$(adb connect "$WIRELESS_ENDPOINT" 2>&1); then
         echo -e "${RED}Wireless ADB connection failed: $connect_result${RESET}" >&2
@@ -156,17 +181,27 @@ adb_target() {
 }
 
 # ---------------- Timestamp & Output ----------------
-timestamp=$(date +'%Y-%m-%d_%H-%M-%S')
+mkdir -p -- "$OUTPUT_DIR" || fail "Unable to create output directory: $OUTPUT_DIR"
+output_dir=$(cd -- "$OUTPUT_DIR" && pwd -P) || fail "Unable to resolve output directory: $OUTPUT_DIR"
+timestamp=$(date +'%Y-%m-%d_%H-%M-%S') || fail "Unable to generate export timestamp."
 case "$EXPORT_MODE" in
-    csv)  output_file="Secret_Codes_${timestamp}.csv" ;;
-    json) output_file="Secret_Codes_${timestamp}.json" ;;
-    *)    output_file="Secret_Codes_${timestamp}.txt" ;;
+    csv)  ext=csv ;;
+    json) ext=json ;;
+    *)    ext=txt ;;
 esac
+output_file="$output_dir/Secret_Codes_$timestamp.$ext"
+if [ -e "$output_file" ] || [ -L "$output_file" ]; then
+    output_file="$output_dir/Secret_Codes_${timestamp}_$$.$ext"
+fi
+temp_file=$(mktemp "$output_dir/.Secret_Codes_$timestamp.XXXXXX") || fail "Cannot write to output directory: $output_dir"
 
 # ---------------- Device Info ----------------
-man=$(adb_target shell getprop ro.product.manufacturer 2>/dev/null)
-model=$(adb_target shell getprop ro.product.model 2>/dev/null)
-os_ver=$(adb_target shell getprop ro.build.version.release 2>/dev/null)
+man=$(adb_target shell getprop ro.product.manufacturer) || fail "Manufacturer query failed."
+model=$(adb_target shell getprop ro.product.model) || fail "Model query failed."
+os_ver=$(adb_target shell getprop ro.build.version.release) || fail "Android version query failed."
+man=${man%$'\r'}
+model=${model%$'\r'}
+os_ver=${os_ver%$'\r'}
 
 # ---------------- Banner ----------------
 show_banner() {
@@ -184,96 +219,153 @@ show_banner() {
     echo
 }
 
-# ---------------- Initialize Output ----------------
+# ---------------- Serialize export ----------------
+csv_quote() {
+    local value=$1
+    value=${value//\"/\"\"}
+    printf '"%s"' "$value"
+}
+
+# Escape JSON strings (including ASCII control characters) without requiring Python.
+json_quote() {
+    local value=$1 ch escaped i
+    local LC_ALL=C
+    printf '"'
+    for ((i=0; i<${#value}; i++)); do
+        ch=${value:i:1}
+        case "$ch" in
+            '"') printf '\\"' ;;
+            '\') printf '\\\\' ;;
+            [[:cntrl:]])
+                printf -v escaped '\\u%04x' "'$ch"
+                printf '%s' "$escaped"
+                ;;
+            *) printf '%s' "$ch" ;;
+        esac
+    done
+    printf '"'
+}
+
 init_output() {
     case "$EXPORT_MODE" in
-        csv)
-            echo "manufacturer,model,os_version,package,secret_code" > "$output_file"
-            ;;
+        csv) printf '%s\n' 'manufacturer,model,os_version,package,secret_code,scheme' ;;
         json)
-            cat > "$output_file" <<EOF
-{
-  "manufacturer": "$(echo "$man" | sed 's/"/\\"/g')",
-  "model": "$(echo "$model" | sed 's/"/\\"/g')",
-  "os_version": "$(echo "$os_ver" | sed 's/"/\\"/g')",
-  "generated_at": "$timestamp",
-  "results": [
-EOF
+            printf '{\n  "manufacturer": %s,\n  "model": %s,\n  "os_version": %s,\n  "generated_at": %s,\n  "results": [\n' \
+                "$(json_quote "$man")" "$(json_quote "$model")" \
+                "$(json_quote "$os_ver")" "$(json_quote "$timestamp")"
             ;;
-        *)
-            : > "$output_file"
-            ;;
+        *) : ;;
     esac
 }
 
-# ---------------- Finalize JSON ----------------
-finalize_json() {
-    [ "$EXPORT_MODE" != "json" ] && return
-    # Remove trailing comma if present
-    sed -i '$ s/,$//' "$output_file"
-    echo "  ]" >> "$output_file"
-    echo "}" >> "$output_file"
+# ---------------- Scheme-scoped parser ----------------
+# AOSP prints action/category/scheme/authority fields in each IntentFilter
+# block at the same indentation. Clear state at every new block, action,
+# unknown line, indentation change or scheme list following authorities.
+# Only literal authorities for the secret-code scheme are emitted.
+extract_codes() {
+    awk '
+    function reset() { secret=0; seen_authority=0; depth=-1 }
+    BEGIN { reset() }
+    {
+        sub(/\r$/, "")
+        match($0, /^[ \t]*/)
+        indent=RLENGTH
+        line=substr($0, indent+1)
+        if (indent != depth) { reset(); depth=indent }
+        if (line ~ /^Action: "/) { reset(); depth=indent; next }
+        if (line ~ /^Scheme: "/) {
+            if (seen_authority) { reset(); depth=indent }
+            if (line ~ /^Scheme: "android_secret_code"[ \t]*$/) secret=1
+            next
+        }
+        if (line ~ /^Authority: "/) {
+            seen_authority=1
+            if (secret && line ~ /^Authority: "[A-Za-z0-9][A-Za-z0-9._-]*":[ \t]*-1[ \t]*$/) {
+                split(line, parts, "\"")
+                print parts[2]
+            }
+            next
+        }
+        if (line ~ /^(Category|Ssp|Path|Type|StaticType|MimeGroup): /) next
+        reset()
+    }' | LC_ALL=C sort -u
 }
 
 # ---------------- Secret Code Dump ----------------
+record_count=0
+failed_packages=0
+
+write_record() {
+    local pkg=$1 code=$2
+    case "$EXPORT_MODE" in
+        csv)
+            printf '%s,%s,%s,%s,%s,%s\n' \
+                "$(csv_quote "$man")" "$(csv_quote "$model")" "$(csv_quote "$os_ver")" \
+                "$(csv_quote "$pkg")" "$(csv_quote "$code")" '"android_secret_code"'
+            ;;
+        json)
+            if [ "$record_count" -gt 0 ]; then printf ',\n' || return 1; fi
+            printf '    {"package": %s, "secret_code": %s, "scheme": "android_secret_code"}' \
+                "$(json_quote "$pkg")" "$(json_quote "$code")"
+            ;;
+        text) printf '  %s\n' "$code" ;;
+    esac
+}
+
 android_secret_code_dump() {
-
-    package_name_trim=$(adb_target shell 'pm list packages -s -f' \
-        | awk -F 'package:' '{print $2}' \
-        | awk -F '=' '{print $2}')
-
-    for pkg in ${package_name_trim}; do
-
-        # Show package name in white if not in QUIET mode
-        [ "$QUIET" -eq 0 ] && echo -e "${WHITE}${pkg}${RESET}"
-
-        # Write package name to output file if text export mode
-        [ "$EXPORT_MODE" = "text" ] && echo "$pkg" >> "$output_file"
-
-        # Extract secret codes using original reliable method
-        codes=$(adb_target shell pm dump "$pkg" 2>/dev/null \
-            | grep -E 'Scheme: "android_secret_code"|Authority: "[0-9].*"|Authority: "[A-Z].*"' \
-            | awk -F '"' '/Authority:/ {print $2}' \
-            | sort -u)
-
-        # Skip packages with no codes
-        [ -z "$codes" ] && continue
-
-        # Process each found code
-        while read -r code; do
-            case "$EXPORT_MODE" in
-                csv)
-                    echo "\"$man\",\"$model\",\"$os_ver\",\"$pkg\",\"$code\"" >> "$output_file"
-                    ;;
-                json)
-                    cat >> "$output_file" <<EOF
-{
-  "package": "$(echo "$pkg" | sed 's/"/\\"/g')",
-  "secret_code": "$(echo "$code" | sed 's/"/\\"/g')"
-},
-EOF
-                    ;;
-                text|*)
-                    [ "$QUIET" -eq 0 ] && echo -e "  ${GREEN}${code}${RESET}"
-                    echo "  $code" >> "$output_file"
-                    ;;
-            esac
+    local package_list pkg line dump codes code state
+    package_list=$(adb_target shell pm list packages -s -f) || fail "System package listing failed."
+    # Some ADB versions return CRLF. Validate names before supplying them to adb.
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        [[ "$line" == package:*"="* ]] || continue
+        pkg=${line##*=}
+        [[ "$pkg" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$ ]] || continue
+        if [ "$QUIET" -ne 1 ]; then printf '%s\n' "$pkg"; fi
+        if ! dump=$(adb_target shell pm dump "$pkg" 2>/dev/null); then
+            state=$(adb_target get-state 2>/dev/null) || fail "ADB device disconnected while scanning."
+            [ "${state%$'\r'}" = device ] || fail "ADB device disconnected while scanning."
+            printf 'Warning: unable to dump %s; skipping.\n' "$pkg" >&2
+            failed_packages=$((failed_packages+1))
+            continue
+        fi
+        codes=$(printf '%s\n' "$dump" | extract_codes) || fail "Could not parse package dump: $pkg"
+        [ -n "$codes" ] || continue
+        if [ "$EXPORT_MODE" = text ]; then
+            printf '%s\n' "$pkg" >> "$temp_file" || fail "Export write failed."
+        fi
+        while IFS= read -r code; do
+            [ -n "$code" ] || continue
+            write_record "$pkg" "$code" >> "$temp_file" || fail "Export write failed."
+            record_count=$((record_count+1))
+            if [ "$EXPORT_MODE" = text ] && [ "$QUIET" -ne 1 ]; then
+                printf '  %s\n' "$code"
+            fi
         done <<< "$codes"
-
-        # Add a blank line between packages in text mode
-        [ "$EXPORT_MODE" = "text" ] && echo >> "$output_file"
-    done
+        if [ "$EXPORT_MODE" = text ]; then
+            printf '\n' >> "$temp_file" || fail "Export write failed."
+        fi
+    done <<< "$package_list"
 }
 
 # ---------------- Run ----------------
 show_banner
-init_output
-
-[ "$QUIET" -eq 0 ] && echo -e "${WHITE}Extracting Android secret dialer codes...${RESET}"
+init_output > "$temp_file" || fail "Unable to initialize export."
+if [ "$QUIET" -ne 1 ]; then printf 'Extracting scheme-matched Android secret-code candidates...\n'; fi
 android_secret_code_dump
-finalize_json
-
-[ "$QUIET" -eq 0 ] && echo
-[ "$QUIET" -eq 0 ] && echo -e "${GREEN}✔ Output written to: ${CYAN}${output_file}${RESET}"
-
+if [ "$EXPORT_MODE" = json ]; then
+    printf '\n  ]\n}\n' >> "$temp_file" || fail "Unable to finalize JSON export."
+fi
+# Move only completed exports into place, and never overwrite an existing file.
+mv -n -- "$temp_file" "$output_file" || fail "Unable to finalize output: $output_file"
+[ ! -e "$temp_file" ] && [ -f "$output_file" ] || fail "Export already exists or could not be verified: $output_file"
+temp_file=""
+if [ "$QUIET" -ne 1 ]; then
+    printf '\n%s package/code records exported to: %s\n' "$record_count" "$output_file"
+fi
+if [ "$failed_packages" -gt 0 ]; then
+    printf 'Partial export: %s package dump(s) failed. Output: %s\n' "$failed_packages" "$output_file" >&2
+    exit 2
+fi
 exit 0
