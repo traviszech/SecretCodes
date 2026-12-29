@@ -177,7 +177,8 @@ ADB_SERIAL="${devices[0]}"
 
 # Pin every device command to the selected target, even with USB attached.
 adb_target() {
-    adb -s "$ADB_SERIAL" "$@"
+    # ADB shell can read from stdin; do not let it consume the package loop.
+    adb -s "$ADB_SERIAL" "$@" < /dev/null
 }
 
 # ---------------- Timestamp & Output ----------------
@@ -294,6 +295,7 @@ extract_codes() {
 
 # ---------------- Secret Code Dump ----------------
 record_count=0
+package_count=0
 failed_packages=0
 
 write_record() {
@@ -322,6 +324,7 @@ android_secret_code_dump() {
         [[ "$line" == package:*"="* ]] || continue
         pkg=${line##*=}
         [[ "$pkg" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$ ]] || continue
+        package_count=$((package_count+1))
         if [ "$QUIET" -ne 1 ]; then printf '%s\n' "$pkg"; fi
         if ! dump=$(adb_target shell pm dump "$pkg" 2>/dev/null); then
             state=$(adb_target get-state 2>/dev/null) || fail "ADB device disconnected while scanning."
@@ -347,6 +350,7 @@ android_secret_code_dump() {
             printf '\n' >> "$temp_file" || fail "Export write failed."
         fi
     done <<< "$package_list"
+    [ "$package_count" -gt 0 ] || fail "No valid system packages returned by ADB; export aborted."
 }
 
 # ---------------- Run ----------------
@@ -362,7 +366,7 @@ mv -n -- "$temp_file" "$output_file" || fail "Unable to finalize output: $output
 [ ! -e "$temp_file" ] && [ -f "$output_file" ] || fail "Export already exists or could not be verified: $output_file"
 temp_file=""
 if [ "$QUIET" -ne 1 ]; then
-    printf '\n%s package/code records exported to: %s\n' "$record_count" "$output_file"
+    printf '\n%s system packages scanned; %s package/code records exported to: %s\n' "$package_count" "$record_count" "$output_file"
 fi
 if [ "$failed_packages" -gt 0 ]; then
     printf 'Partial export: %s package dump(s) failed. Output: %s\n' "$failed_packages" "$output_file" >&2
