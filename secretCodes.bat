@@ -94,6 +94,80 @@ function Invoke-TargetAdb {
     Invoke-Adb -Arguments (@('-s', $script:serial) + $Arguments)
 }
 
+# Normalize equivalent IP/port spellings without resolving unknown hostnames.
+function Get-EndpointKey {
+    param([string]$Value)
+    if ($Value -notmatch '^(?:\[(?<address>[^\]]+)\]|(?<address>[^:]+)):(?<port>[0-9]{1,5})$') {
+        return
+    }
+    $hostText = $Matches['address']
+    $portNumber = [int]$Matches['port']
+    if ($portNumber -lt 1 -or $portNumber -gt 65535) { return }
+    $ip = $null
+    if ([System.Net.IPAddress]::TryParse($hostText, [ref]$ip)) {
+        $hostText = $ip.ToString()
+    }
+    '{0}:{1}' -f $hostText.TrimEnd('.').ToLowerInvariant(), $portNumber
+}
+
+function Get-MdnsSerialKey {
+    param([string]$Value)
+    ($Value -replace '\.local\.?$', '').TrimEnd('.').ToLowerInvariant()
+}
+
+function Get-OnlineDevices {
+    param([string[]]$Lines)
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^([^\s]+)\s+device(?:\s|$)') {
+            $Matches[1]
+        }
+    }
+}
+
+function Find-WirelessDevices {
+    param([string[]]$Online, [string[]]$EndpointAliases)
+    if (-not $EndpointAliases.Count) {
+        # Both traditional host:port and TLS/mDNS serials are wireless.
+        $Online | Where-Object { $_ -match '(?::[0-9]+|_adb-tls-connect\._tcp(?:\.local)?\.?)$' }
+        return
+    }
+
+    $endpointKeys = @($EndpointAliases | ForEach-Object { Get-EndpointKey $_ })
+    $direct = @(
+        foreach ($candidate in $Online) {
+            $key = Get-EndpointKey $candidate
+            if ($EndpointAliases -contains $candidate -or ($key -and $endpointKeys -contains $key)) {
+                $candidate
+            }
+        }
+    )
+    if ($direct.Count) {
+        $direct
+        return
+    }
+
+    # An already-connected Android 11+ device may be listed by mDNS service
+    # rather than by IP:port. Only use a service mapped to the requested endpoint.
+    $services = Invoke-Adb -Arguments @('mdns', 'services')
+    if ($services.ExitCode -ne 0) { return }
+    $serviceKeys = @(
+        foreach ($line in $services.Lines) {
+            if ($line -match '^\s*(?<instance>\S+)\s+(?<type>_adb-tls-connect\._tcp\.?)\s+(?<address>\S+)\s*$') {
+                $instance = $Matches['instance']
+                $serviceType = $Matches['type']
+                $serviceAddress = $Matches['address']
+                $serviceEndpointKey = Get-EndpointKey $serviceAddress
+                if ($serviceEndpointKey -and $endpointKeys -contains $serviceEndpointKey) {
+                    Get-MdnsSerialKey ($instance.TrimEnd('.') + '.' + $serviceType)
+                }
+            }
+        }
+    )
+    foreach ($candidate in $Online) {
+        if ($serviceKeys -contains (Get-MdnsSerialKey $candidate)) { $candidate }
+    }
+}
+
 function Get-RequiredAdbOutput {
     param([string[]]$Arguments, [string]$Description)
     $response = Invoke-TargetAdb -Arguments $Arguments
@@ -109,20 +183,27 @@ try {
     $wireless = $env:SC_WIRELESS -eq '1'
     $endpoint = $env:SC_ENDPOINT
 
-    # Use the system PATH, or an adb.exe placed beside the batch file.
-    $adbCommand = Get-Command adb.exe -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($adbCommand) {
-        $script:adbPath = $adbCommand.Source
-    } else {
-        $localAdb = Join-Path (Split-Path -Parent $env:SC_SELF) 'adb.exe'
-        if (-not (Test-Path -LiteralPath $localAdb -PathType Leaf)) {
+    # Prefer the explicitly chosen Platform-Tools folder (script directory or
+    # working directory), so an older PATH installation cannot take precedence.
+    $script:adbPath = $null
+    foreach ($folder in @((Split-Path -Parent $env:SC_SELF), (Get-Location).Path)) {
+        $localAdb = Join-Path $folder 'adb.exe'
+        if (Test-Path -LiteralPath $localAdb -PathType Leaf) {
+            $script:adbPath = $localAdb
+            break
+        }
+    }
+    if (-not $script:adbPath) {
+        $adbCommand = Get-Command adb.exe -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $adbCommand) {
             throw 'ADB not found. Add Android SDK Platform-Tools to PATH or place this BAT beside adb.exe.'
         }
-        $script:adbPath = $localAdb
+        $script:adbPath = $adbCommand.Source
     }
 
     $connectResponse = $null
+    $endpointAliases = @()
     if ($endpoint) {
         if ($endpoint -notmatch '^(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[A-Za-z0-9:.%_-]+\]):([0-9]{1,5})$') {
             throw 'Invalid wireless endpoint. Use HOST:PORT (or [IPv6]:PORT).'
@@ -132,43 +213,54 @@ try {
             throw 'Invalid wireless port. Use a port from 1 through 65535.'
         }
         $connectResponse = Invoke-Adb -Arguments @('connect', $endpoint)
-        if ($connectResponse.ExitCode -ne 0) {
-            throw "Wireless ADB connection failed: $($connectResponse.Lines -join ' ')"
-        }
-    }
-
-    $deviceList = Invoke-Adb -Arguments @('devices')
-    if ($deviceList.ExitCode -ne 0) {
-        throw "Unable to list ADB devices: $($deviceList.Lines -join ' ')"
-    }
-
-    # Match only online, authorized devices; ignore USB when wireless is selected.
-    $devices = @(
-        foreach ($line in $deviceList.Lines) {
-            if ($line -cmatch '^([^\s]+)\s+device(?:\s|$)') {
-                $candidate = $Matches[1]
-                if ($wireless) {
-                    if ($endpoint) {
-                        if ($candidate -cne $endpoint) { continue }
-                    } elseif ($candidate -cnotmatch '(?::[0-9]+|\._adb-tls-connect\._tcp\.?)$') {
-                        continue
-                    }
-                }
-                $candidate
+        # ADB can return success before the transport is online or normalize
+        # the endpoint in its "connected to" response. Inspect the device list
+        # before deciding whether the connection succeeded.
+        $endpointAliases = @($endpoint)
+        foreach ($line in $connectResponse.Lines) {
+            if ($line -match '^\s*(?:already\s+)?connected to\s+(\S+)\s*$') {
+                $endpointAliases += $Matches[1]
             }
         }
-    )
+    }
+
+    # Give a wireless transport time to change from offline to authorized.
+    # Never fall back to an unrelated device when an endpoint was requested.
+    $attempts = if ($wireless) { 6 } else { 1 }
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        $deviceList = Invoke-Adb -Arguments @('devices', '-l')
+        if ($deviceList.ExitCode -ne 0) {
+            throw "Unable to list ADB devices: $($deviceList.Lines -join ' ')"
+        }
+        $online = @(Get-OnlineDevices -Lines $deviceList.Lines)
+        if ($wireless) {
+            $devices = @(Find-WirelessDevices -Online $online -EndpointAliases $endpointAliases)
+        } else {
+            $devices = $online
+        }
+        if ($devices.Count -gt 0 -or $attempt -eq $attempts) { break }
+        Start-Sleep -Seconds 1
+    }
 
     if ($devices.Count -ne 1) {
+        $details = "ADB executable: $script:adbPath" + [Environment]::NewLine +
+            ($deviceList.Lines -join [Environment]::NewLine)
         if ($wireless) {
             $message = "Expected exactly one authorized wireless ADB device, found: $($devices.Count)."
-            if ($connectResponse) { $message += " $($connectResponse.Lines -join ' ')" }
-            throw "$message Enable Wireless debugging, pair if required, and connect using -wireless HOST:PORT."
+            if ($connectResponse) { $message += " adb connect: $($connectResponse.Lines -join ' ')" }
+            throw ($message + [Environment]::NewLine +
+                'Enable Wireless debugging, pair if required, and use the connection port (not the pairing port).' +
+                [Environment]::NewLine + $details)
         }
-        throw "Expected exactly one connected device, found: $($devices.Count)."
+        throw ("Expected exactly one connected device, found: $($devices.Count)." +
+            [Environment]::NewLine + $details)
     }
 
     $script:serial = $devices[0]
+    $state = Invoke-TargetAdb -Arguments @('get-state')
+    if ($state.ExitCode -ne 0 -or $state.Lines -notcontains 'device') {
+        throw "Selected ADB device $script:serial is not ready: $($state.Lines -join ' ')"
+    }
     $manufacturer = (Get-RequiredAdbOutput -Arguments @('shell', 'getprop', 'ro.product.manufacturer') -Description 'Manufacturer query') -join "`n"
     $model = (Get-RequiredAdbOutput -Arguments @('shell', 'getprop', 'ro.product.model') -Description 'Model query') -join "`n"
     $osVersion = (Get-RequiredAdbOutput -Arguments @('shell', 'getprop', 'ro.build.version.release') -Description 'Android version query') -join "`n"
@@ -185,6 +277,7 @@ try {
         Write-Host " Model:        $model"
         Write-Host " OS Version:   $osVersion"
         Write-Host " ADB Device:   $script:serial"
+        Write-Host " ADB Path:     $script:adbPath"
         Write-Host " Output File:  $outputFile"
         Write-Host " Mode:         $mode"
         Write-Host ('=' * 60)

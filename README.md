@@ -88,6 +88,24 @@ From PowerShell, prefix the batch filename with `.\`. For example: `.\secretCode
 
 Wireless ADB pairing follows the instructions below; use the same `adb pair` command and replace `./secretCodes.sh` with `secretCodes.bat` in the examples. The batch file writes timestamped UTF-8 text, CSV or JSON exports (legacy filtering, without the Bash scheme evidence field) to the current working directory and returns a nonzero exit code for connection failures or fatal extraction errors.
 
+If ADB says it is connected but the batch file reports zero devices, check:
+
+```bat
+where adb
+adb version
+adb devices -l
+adb mdns services
+```
+
+The Windows script prefers `adb.exe` beside the script, then one in the current directory, then one on `PATH`. It waits briefly for wireless authorization and can match an mDNS service to the specified connection endpoint. Only devices with the status `device` are selected. If selection fails, the script prints the actual ADB executable and detected device list to help diagnose the issue.
+
+To run the Windows wireless selection regression tests without a phone, from PowerShell run:
+
+```powershell
+.\tests\test_windows_wireless.ps1
+```
+
+
 ---
 
 ### 📡 Wireless ADB
